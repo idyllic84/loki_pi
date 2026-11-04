@@ -1,0 +1,39 @@
+{
+  "name": "loki_pi",
+  "version": "1.1.0",
+  "description": "Microsoft Loki (Entra M365 SSO) Model Provider Extension for Pi Coding Agent",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.ts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/idyllic84/loki_pi.git"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/live-catalog.test.ts tests/web-grounding.test.ts"
+  },
+  "os": [
+    "win32"
+  ],
+  "dependencies": {
+    "@azure/msal-node": "^7.1.0",
+    "@azure/msal-node-extensions": "^5.5.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

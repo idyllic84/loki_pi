@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import type { ExtensionCommandContext, McpServerConfig } from "@earendil-works/pi-coding-agent";
+import { fetchLokiModels } from "../catalog.ts";
+
+const endpoint = "https://catalog.example.test/llmapi";
+const credential = { type: "oauth" as const, access: "TEST-NOT-A-REAL-TOKEN", refresh: "wam:test@example.test", expires: Date.now() + 86400_000 };
+function entry(id: string) {
+	return { id, name: id, supported_endpoints: ["/v1/messages"], capabilities: {
+		limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 64000 },
+		supports: { reasoning_effort: ["low", "medium", "high"] },
+	} };
+}
+function context(extra: any = {}) {
+	return { credential, allowNetwork: true, baseUrl: endpoint, signal: AbortSignal.timeout(5000),
+		publish: async ({ update }: any) => { update?.(); return true; }, ...extra };
+}
+
+// All HTTP responses are mocked. No Microsoft requests, broker calls or real
+// credentials are used by this suite.
+test("fetch uses the configured provider /models endpoint and accepts newly discovered IDs", async (t) => {
+	let calls = 0;
+	t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+		calls++;
+		assert.equal(url, endpoint + "/models");
+		assert.equal((init.headers as any).Authorization, "Bearer TEST-NOT-A-REAL-TOKEN");
+		assert.equal((init.headers as any)["X-Llm-Api-Version"], "2026-10-21");
+		return new Response(JSON.stringify({ data: [entry("claude-future-test-model")] }));
+	});
+	const result = await fetchLokiModels(context());
+	assert.equal(calls, 1);
+	assert.deepEqual(result.map((model) => model.id), ["claude-future-test-model"]);
+	assert.ok(result.every((model) => model.baseUrl === endpoint));
+});
+
+test("empty and unsupported-only catalogs remain empty, never replaced by baseline", async (t) => {
+	let payload: any = { data: [] };
+	t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify(payload)));
+	assert.deepEqual(await fetchLokiModels(context()), []);
+	payload = { data: [{ id: "unsupported-image-model", supported_endpoints: ["/images"] }] };
+	assert.deepEqual(await fetchLokiModels(context()), []);
+});
+
+test("missing authentication is explicit and cannot trigger a broker/static fallback", async (t) => {
+	const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not call HTTP"); });
+	await assert.rejects(fetchLokiModels(context({ credential: undefined })), /Run \/login loki/);
+	assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("HTTP and malformed responses fail explicitly without logging full server payloads", async (t) => {
+	let response = new Response("PRIVATE-SERVER-DETAILS", { status: 403 });
+	t.mock.method(globalThis, "fetch", async () => response);
+	await assert.rejects(fetchLokiModels(context()), (error: any) => {
+		assert.match(error.message, /HTTP 403/);
+		assert.doesNotMatch(error.message, /PRIVATE-SERVER-DETAILS/);
+		return true;
+	});
+	response = new Response(JSON.stringify({ unrelated: [] }));
+	await assert.rejects(fetchLokiModels(context()), /Invalid Loki \/models response/);
+});
+
+const sdk = process.env.PI_TEST_SDK;
+let extensionPromise: Promise<any> | undefined;
+async function extension() {
+	if (!extensionPromise) {
+		const require = createRequire(join(sdk!, "package.json"));
+		const { createJiti } = require("jiti");
+		const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
+			"@earendil-works/pi-ai/compat": join(sdk!, "../ai/dist/compat.js"),
+			"@earendil-works/pi-ai": join(sdk!, "../ai/dist/compat.js"),
+			"@earendil-works/pi-coding-agent": join(sdk!, "dist/index.js"),
+		} });
+		extensionPromise = jiti.import(new URL("../index.ts", import.meta.url).href);
+	}
+	return extensionPromise;
+}
+
+test("provider starts empty, ignores stored snapshots and never persists model lists", { skip: !sdk }, async (t) => {
+	const { createLokiProvider } = await extension();
+	const provider = createLokiProvider(endpoint);
+	const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline: no HTTP"); });
+	assert.deepEqual(provider.getModels(), []);
+	const publications: any[] = [];
+	await provider.refreshModels(context({ allowNetwork: false, stored: { models: [{ id: "stale-opus-5.5", provider: "loki", baseUrl: endpoint }] },
+		publish: async (publication: any) => { publications.push(publication); publication.update?.(); return true; },
+	}));
+	assert.equal(fetch.mock.callCount(), 0);
+	assert.deepEqual(provider.getModels(), []);
+	assert.equal(publications[0].persist, null); // only Loki's old cache entry is removed
+});
+
+test("every live refresh makes a new request and replaces additions, removals and empty results", { skip: !sdk }, async (t) => {
+	const { createLokiProvider } = await extension();
+	const provider = createLokiProvider(endpoint);
+	let data = [entry("model-a"), entry("model-b")];
+	const fetch = t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ data })));
+	await provider.refreshModels(context());
+	assert.deepEqual(provider.getModels().map((m: any) => m.id), ["model-a", "model-b"]);
+	data = [entry("model-b")];
+	await provider.refreshModels(context());
+	assert.deepEqual(provider.getModels().map((m: any) => m.id), ["model-b"]);
+	data = [];
+	await provider.refreshModels(context());
+	assert.deepEqual(provider.getModels(), []);
+	assert.equal(fetch.mock.callCount(), 3);
+});
+
+test("a failed live refresh clears the previous in-memory catalog", { skip: !sdk }, async (t) => {
+	const { createLokiProvider } = await extension();
+	const provider = createLokiProvider(endpoint);
+	let fail = false;
+	t.mock.method(globalThis, "fetch", async () => fail
+		? new Response("not allowed", { status: 403 })
+		: new Response(JSON.stringify({ data: [entry("model-a")] })));
+	await provider.refreshModels(context());
+	assert.equal(provider.getModels().length, 1);
+	fail = true;
+	await assert.rejects(provider.refreshModels(context()), /HTTP 403/);
+	assert.deepEqual(provider.getModels(), []);
+});
+
+test("startup awaits /models before registering provider; cache-only phase cannot overwrite it", { skip: !sdk }, async (t) => {
+	const ext = await extension();
+	const dir = mkdtempSync(join(tmpdir(), "pi-loki-live-only-"));
+	const oldDir = process.env.PI_CODING_AGENT_DIR;
+	const oldOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	delete process.env.PI_OFFLINE;
+	try {
+		writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { loki: { baseUrl: endpoint } } }));
+		writeFileSync(join(dir, "auth.json"), JSON.stringify({ loki: credential }));
+		let requests = 0;
+		t.mock.method(globalThis, "fetch", async (url: string) => {
+			assert.equal(url, endpoint + "/models");
+			requests++;
+			return new Response(JSON.stringify({ data: [entry("live-only-model")] }));
+		});
+		const providers: any[] = [];
+		const pi = { registerProvider: (provider: any) => {
+			assert.deepEqual(provider.getModels().map((model: any) => model.id), ["live-only-model"]);
+			providers.push(provider);
+		}, registerCommand: () => {}, registerMcpServer: () => {}, unregisterMcpServer: () => {}, on: () => () => {} };
+		await ext.default(pi);
+		await ext.default(pi); // reload makes another request, not a cache read
+		assert.equal(requests, 2);
+		const provider = providers.at(-1);
+		await provider.refreshModels(context({ allowNetwork: false, stored: { models: [{ id: "old-cached-model" }] } }));
+		assert.deepEqual(provider.getModels().map((model: any) => model.id), ["live-only-model"]);
+	} finally {
+		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
+		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("startup registers provider-authenticated MCP; endpoint changes replace it even before login", { skip: !sdk }, async (t) => {
+	const ext = await extension();
+	const dir = mkdtempSync(join(tmpdir(), "pi-loki-grounding-"));
+	const oldDir = process.env.PI_CODING_AGENT_DIR;
+	const oldOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	process.env.PI_OFFLINE = "1";
+	try {
+		t.mock.method(globalThis, "fetch", async () => { throw new Error("must not call HTTP"); });
+		t.mock.method(console, "error", () => {});
+		const servers = new Map<string, McpServerConfig>();
+		const commands = new Map<string, { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }>();
+		await ext.default({
+			registerProvider: () => {},
+			registerMcpServer: (name: string, config: McpServerConfig) => { servers.set(name, config); },
+			unregisterMcpServer: (name: string) => { servers.delete(name); },
+			registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }) => { commands.set(name, command); },
+			on: () => () => {},
+		});
+		const startup = servers.get("loki-web");
+		assert.ok(startup && "url" in startup);
+		assert.equal(startup.enabled, false);
+		assert.deepEqual(startup.auth, { provider: "loki" });
+		delete process.env.PI_OFFLINE;
+		const ctx = { modelRegistry: { getProviderAuth: async () => undefined }, ui: { notify: () => {} } } as unknown as ExtensionCommandContext;
+		const command = commands.get("loki-endpoint");
+		assert.ok(command);
+		for (const ring of ["msit", "df", "prod"]) {
+			await command.handler(ring, ctx);
+			const config = servers.get("loki-web");
+			assert.ok(config && "url" in config);
+			const prefix = ring === "prod" ? "" : `${ring}.`;
+			assert.equal(config.url, `https://${prefix}loki.delve.office.com/api/v1/llmapi/tools/web/mcp`);
+			assert.equal(config.enabled, true);
+		}
+	} finally {
+		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
+		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("startup without auth or in offline mode keeps login/endpoint commands but no model fallback", { skip: !sdk }, async (t) => {
+	const ext = await extension();
+	const dir = mkdtempSync(join(tmpdir(), "pi-loki-no-catalog-"));
+	const oldDir = process.env.PI_CODING_AGENT_DIR;
+	const oldOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	delete process.env.PI_OFFLINE;
+	try {
+		const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not call HTTP"); });
+		const warnings: string[] = [];
+		t.mock.method(console, "error", (message: string) => warnings.push(message));
+		const providers: any[] = [];
+		const commands: string[] = [];
+		const pi = { registerProvider: (provider: any) => providers.push(provider),
+			registerCommand: (name: string) => commands.push(name),
+			registerMcpServer: () => {}, unregisterMcpServer: () => {}, on: () => () => {} };
+		await ext.default(pi);
+		assert.match(warnings[0], /Run \/login loki/);
+		assert.deepEqual(providers[0].getModels(), []);
+		assert.ok(commands.includes("loki-endpoint"));
+		writeFileSync(join(dir, "auth.json"), JSON.stringify({ loki: credential }));
+		process.env.PI_OFFLINE = "1";
+		await ext.default(pi);
+		assert.match(warnings[1], /PI_OFFLINE/);
+		assert.deepEqual(providers[1].getModels(), []);
+		assert.equal(fetch.mock.callCount(), 0);
+	} finally {
+		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
+		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
