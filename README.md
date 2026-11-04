@@ -1,40 +1,24 @@
 # loki_pi
 
-面向 [Pi Coding Agent](https://pi.dev) 的 **Microsoft Entra (Loki LLM API) Model Provider 扩展**。
+在 [Pi Coding Agent](https://pi.dev) 中使用企业 Microsoft 365 身份连接 Loki，直接使用 Loki 上的 Claude、GPT 等模型，以及配套的网页搜索与网页正文抓取能力。
 
-在 Pi 中通过 Windows WAM Broker 获取企业 M365 Entra Token 并直连 Loki LLM API，提供 **Claude (`/v1/messages`)** 与 **OpenAI (`/responses`)** 模型家族、实时模型目录同步、云端配额查询（`/loki-usage`）、多环境切换（`/loki-endpoint`）以及原生 WebGrounding MCP 搜索/网页抓取服务（`loki-web`）。
+## 使用前准备
 
----
+- Windows 电脑，已登录企业 Microsoft 365 账号。
+- 账号具备 Loki 服务访问权限。
+- 已安装可用的 `pi` 命令（建议使用带内置 MCP 支持的版本）。
 
-## 一、主要功能
+> 本扩展不是微软或 Pi 的官方产品。安装不会授予 Loki 访问权限；所有调用以你的企业身份发送，用量和数据处理受上游服务及组织政策约束。
 
-- **Windows WAM SSO 认证**：通过 `@azure/msal-node` 与 `@azure/msal-node-extensions` 原生调用 Windows WAM Broker，支持静默 SSO、指定 UPN 登录与系统账号选择器，无控制台弹窗（`windowsHide: true`）。
-- **纯实时模型发现（`GET /models`）**：启动、登录、`/reload` 或切换环境时实时拉取 `<endpoint>/models`，无静态内置模型清单，也不落盘缓存旧模型快照。
-- **多环境热切换（`/loki-endpoint`）**：支持在会话中随时切换 `prod`、`msit`、`df` 或自定义 HTTPS 地址，并自动同步对应环境的模型列表与 WebGrounding MCP 地址。
-- **实时云端配额查询（`/loki-usage`）**：实时请求 `GET /quota`（`X-Llm-Api-Version: 2026-09-28`），展示当前周期已消耗的 `ai_credits`、折算美元金额与周期重置时间。
-- **内置 Loki WebGrounding MCP（`loki-web`）**：自动向 Pi 注册 Streamable HTTP MCP 服务（`<endpoint>/tools/web/mcp`），复用 `loki` Provider 的实时鉴权，直接向模型暴露 `mcp__loki_web__web`（网页搜索）与 `mcp__loki_web__browse`（网页正文抓取）两个工具。
+## 第一步：安装扩展
 
----
-
-## 二、安装与初始化
-
-### 1. 环境要求
-
-| 项目 | 说明 |
-|---|---|
-| 操作系统 | **Windows**（依赖 Windows WAM Broker 进行 SSO） |
-| M365 登录态 | 本机已登录企业 M365 账号 |
-| Pi Coding Agent | 已安装可用的 `pi` CLI（建议使用带内置 MCP 支持的版本） |
-
-### 2. 安装方式
-
-#### 方式一：通过 Git 直接安装（推荐）
+推荐直接通过 Git 安装：
 
 ```powershell
 pi install git:github.com/idyllic84/loki_pi
 ```
 
-#### 方式二：从本地目录安装
+也可以先下载到本地再安装：
 
 ```powershell
 git clone https://github.com/idyllic84/loki_pi.git
@@ -43,64 +27,130 @@ npm install
 pi install .
 ```
 
-验证安装状态：
+可以通过以下命令查看已安装扩展：
 
 ```powershell
 pi list
-pi --list-models | findstr loki
 ```
 
-### 3. 登录
+## 第二步：启动 Pi 并先登录
 
-在 Pi 交互会话中执行：
+启动 Pi：
+
+```powershell
+pi
+```
+
+**先在 Pi 会话中执行：**
 
 ```text
-/login  →  Sign in with an account  →  Microsoft Entra
+/login
 ```
 
-支持三种认证模式：
-- **M365 Silent SSO**：直接复用本机已登录账号静默获取 Token（通常无需弹窗）
-- **Specify M365 account (UPN / email)**：手动输入账号邮箱
-- **Windows account picker**：唤起 Windows 系统账号选择器
+在登录列表中选择 **Microsoft Entra**，再按需求选择登录方式：
 
-登录成功后，可通过 `/model` 搜索 `loki` 选择模型，或启动时指定 `pi --model loki/claude-opus-5.5`。
+- **M365 Silent SSO**：直接使用本机已登录的企业账号静默认证，通常最省事。
+- **Specify M365 account (UPN / email)**：手动输入要使用的企业邮箱。
+- **Windows account picker**：打开 Windows 系统账号选择器切换或添加账号。
 
----
+登录成功后，Pi 会自动拉取当前环境的实时模型列表，并在令牌过期前静默刷新。需要退出登录时，执行 `/logout` 并选择 **Microsoft Entra**。
 
-## 三、使用指南
+## 第三步：用 `/model` 选择模型和推理强度
 
-### 1. 切换环境（`/loki-endpoint`）
-
-默认环境为生产环境 `https://loki.delve.office.com/api/v1/llmapi`。可在 Pi 会话中直接执行：
+登录完成后，在 Pi 会话中输入：
 
 ```text
-/loki-endpoint              # 弹出交互式菜单选择 Production / MSIT / Dogfood / Custom URL
-/loki-endpoint prod         # 切换到生产环境 https://loki.delve.office.com/api/v1/llmapi
-/loki-endpoint msit         # 切换到 MSIT 环境 https://msit.loki.delve.office.com/api/v1/llmapi
-/loki-endpoint df           # 切换到 Dogfood 环境 https://df.loki.delve.office.com/api/v1/llmapi
-/loki-endpoint https://...  # 切换到自定义 HTTPS 地址
+/model
 ```
 
-设置会持久化到 `~/.pi/agent/models.json` 的 `providers.loki.baseUrl` 中，并立即刷新 `/models` 与 `loki-web` MCP 地址。
+搜索 `loki` 并选择需要的模型，例如 `loki/claude-opus-5.5`、`loki/claude-opus-5` 或 `loki/gpt-61-sol`。按 `Ctrl+S` 可将当前模型保存为默认模型。
 
-### 2. 查询云端配额与用量（`/loki-usage`）
+调整思考/推理强度：
+
+- 输入 `/thinking` 选择当前模型支持的档位；
+- 或使用 `Shift+Tab` 循环切换推理强度。
+
+下次启动时也可以直接在命令行指定：
+
+```powershell
+pi --model loki/claude-opus-5.5:high
+```
+
+模型列表始终从服务端实时获取，不内置固定模型清单；具体可选模型和推理档位以 `/model`、`/thinking` 显示为准。
+
+## 其他常用功能
+
+### 查看云端用量
 
 ```text
 /loki-usage
 ```
 
-实时输出当前计费周期的服务状态、已消耗 `ai_credits`（及折算美元估算）、额度上限与周期起止时间。
+查看当前计费周期已消耗的 `ai_credits`、估算美元金额、配额上限和重置时间。
 
-### 3. WebGrounding 联网搜索与网页抓取（`loki-web` MCP）
+### 切换服务环境
 
-扩展加载后会自动注册 `loki-web` MCP 服务（可在会话中输入 `/mcp` 查看状态），模型可直接调用：
-- `mcp__loki_web__web`：输入 `query`、`maxResults` (1–6)、`language`、`region`，返回最新网页标题、URL 与日期。
-- `mcp__loki_web__browse`：输入 `url`、`maxLength` (1–20000)，抓取指定网页的纯文本/Markdown 正文。
+默认使用 **prod（生产环境）**，一般无需修改。
 
----
+```text
+/loki-endpoint
+/loki-endpoint prod
+/loki-endpoint msit
+/loki-endpoint df
+```
 
-## 四、测试
+不带参数时会打开环境选择菜单。切换后会自动更新模型列表和网页工具连接，并将自定义环境保存到 `~/.pi/agent/models.json`。
+
+### 网页搜索与阅读（MCP）
+
+扩展会自动注册名为 **`loki-web`** 的 MCP 服务，并在会话中提供两个独立工具：
+
+- `mcp__loki_web__web`：搜索网页标题、链接和日期。
+- `mcp__loki_web__browse`：读取指定网页的正文内容（最多 20,000 字符）。
+
+它们直接复用你的 Loki 登录态，不需要额外配置 API key。可在 Pi 会话中输入 `/mcp` 查看连接状态；若刚完成登录且服务尚未就绪，可在 `/mcp` 中重连或执行 `/reload`。
+
+## 更新扩展
+
+如果通过 Git 安装，可执行：
 
 ```powershell
-npm test
+pi update git:github.com/idyllic84/loki_pi
 ```
+
+如果从本地目录安装，在该目录执行：
+
+```powershell
+git pull --ff-only
+npm install
+```
+
+然后在 Pi 会话中执行 `/reload`，或重启 Pi。
+
+## 常见问题
+
+### `/model` 里看不到 Loki 模型
+
+先确认已经完成 `/login` → `Microsoft Entra`，再执行 `/reload` 或重新打开 `/model`。另外请确认没有开启 `--offline` 或设置 `PI_OFFLINE`；离线模式下不会拉取 Loki 实时模型。
+
+### 登录失败或请求报错
+
+重新执行 `/login`，选择 **Windows account picker** 确认企业账号是否正确，并确认该账号具备当前 Loki 环境的访问权限。
+
+### `/mcp` 里 `loki-web` 未连接
+
+先完成 `/login`，然后在会话中打开 `/mcp` 重新连接，或执行 `/reload`。注意：在终端直接运行 `pi mcp list` 不会加载会话扩展，请进入 Pi 会话后用 `/mcp` 查看。
+
+## 隐私与卸载
+
+- 登录凭证由 Pi 保存在 `~/.pi/agent/auth.json`，环境配置保存在 `~/.pi/agent/models.json`，请勿公开或提交这些文件。
+- 不要在提示词、搜索词或网页 URL 中发送未获授权的数据；抓取到的网页内容应视为不可信外部数据。
+- 不要将 `/loki-endpoint` 指向不可信的自定义地址，否则对方会收到你的令牌和请求内容。
+
+卸载命令：
+
+```powershell
+pi remove git:github.com/idyllic84/loki_pi
+```
+
+如果当初是本地路径安装，请将参数替换为安装时使用的路径。如需清除已保存的登录凭证，可在卸载前先在 Pi 中执行 `/logout`。
