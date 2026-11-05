@@ -159,7 +159,7 @@ function toPiModel(entry: LokiUpstreamModel, baseUrl: string): Model<LokiApi> | 
 	const efforts = entry.capabilities?.supports?.reasoning_effort;
 	const spec: ModelSpec = {
 		id: entry.id,
-		name: `${entry.display_name || entry.name || entry.id} (Loki)`,
+		name: entry.display_name || entry.name || entry.id,
 		baseUrl,
 		contextWindow: limits?.max_context_window_tokens ?? 200_000,
 		maxTokens: limits?.max_output_tokens,

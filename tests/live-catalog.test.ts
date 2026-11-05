@@ -35,6 +35,8 @@ test("fetch uses the configured provider /models endpoint and accepts newly disc
 	assert.equal(calls, 1);
 	assert.deepEqual(result.map((model) => model.id), ["claude-future-test-model"]);
 	assert.ok(result.every((model) => model.baseUrl === endpoint));
+	// Display names come from the catalog verbatim, without a provider suffix.
+	assert.deepEqual(result.map((model) => model.name), ["claude-future-test-model"]);
 });
 
 test("empty and unsupported-only catalogs remain empty, never replaced by baseline", async (t) => {
