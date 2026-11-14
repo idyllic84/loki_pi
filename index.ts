@@ -261,6 +261,14 @@ export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<v
 				return;
 			}
 			const models = ctx.modelRegistry.getModelsOfType("chat", LOKI_PROVIDER_ID);
+			// Rebind the active Loki model so its `baseUrl` points at the new endpoint immediately
+			// without requiring the user to re-run `/model`.
+			if (ctx.model?.provider === LOKI_PROVIDER_ID) {
+				const updatedActiveModel = models.find((m) => m.id === ctx.model?.id);
+				if (updatedActiveModel) {
+					await pi.setModel(updatedActiveModel);
+				}
+			}
 			ctx.ui.notify(
 				`Loki endpoint switched to ${savedUrl} (${models.length} models synced from /models).`,
 				"info",

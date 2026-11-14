@@ -233,3 +233,65 @@ test("startup without auth or in offline mode keeps login/endpoint commands but 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("/loki-endpoint immediately rebinds the active Loki session model to the new baseUrl", { skip: !sdk }, async (t) => {
+	const ext = await extension();
+	const dir = mkdtempSync(join(tmpdir(), "pi-loki-rebind-"));
+	const oldDir = process.env.PI_CODING_AGENT_DIR;
+	const oldOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	process.env.PI_OFFLINE = "1";
+	try {
+		const commands = new Map<string, { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }>();
+		let activeModel: any = {
+			id: "claude-opus-5.5",
+			provider: "loki",
+			baseUrl: "https://loki.delve.office.com/api/v1/llmapi",
+		};
+		let latestProvider: any;
+		await ext.default({
+			registerProvider: (p: any) => { latestProvider = p; },
+			registerMcpServer: () => {},
+			unregisterMcpServer: () => {},
+			registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }) => {
+				commands.set(name, command);
+			},
+			setModel: async (next: any) => {
+				activeModel = next;
+				return true;
+			},
+			on: () => () => {},
+		});
+		delete process.env.PI_OFFLINE;
+		t.mock.method(globalThis, "fetch", async (url: string) => {
+			assert.equal(url, "https://msit.loki.delve.office.com/api/v1/llmapi/models");
+			return new Response(JSON.stringify({ data: [entry("claude-opus-5.5")] }));
+		});
+		const ctx = {
+			model: activeModel,
+			modelRegistry: {
+				getProviderAuth: async () => credential,
+				refresh: async ({ signal }: any) => {
+					await latestProvider.refreshModels({
+						credential,
+						baseUrl: latestProvider.baseUrl,
+						allowNetwork: true,
+						force: true,
+						signal,
+						publish: async ({ update }: any) => { update?.(); return true; },
+					});
+					return { aborted: false, errors: new Map() };
+				},
+				getModelsOfType: () => latestProvider.getModels(),
+			},
+			ui: { notify: () => {} },
+		} as unknown as ExtensionCommandContext;
+
+		await commands.get("loki-endpoint")!.handler("msit", ctx);
+		assert.equal(activeModel.baseUrl, "https://msit.loki.delve.office.com/api/v1/llmapi");
+	} finally {
+		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
+		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
