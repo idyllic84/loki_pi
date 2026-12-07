@@ -1,14 +1,9 @@
 /**
- * Static configuration and shared constants.
+ * Static configuration, endpoint validation, and shared constants.
  *
- * The upstream endpoint is hardcoded on purpose. To point the provider somewhere
- * else, use `models.json` instead of an environment variable:
- *
- *   { "providers": { "loki": { "baseUrl": "https://my-proxy.example.com/llmapi" } } }
- *
- * Pi composes that layer on top of the registered provider, so it overrides the
- * provider `baseUrl` and every model's `baseUrl`, including models discovered
- * later by `fetchModels` (they receive it through `context.baseUrl`).
+ * Custom endpoint selection from `/loki-endpoint` is stored in `~/.pi/agent/loki.json`
+ * rather than `models.json`, so Pi's `ModelRuntime` uses the native Loki provider
+ * directly without wrapping it in a static `models.json` overlay.
  */
 
 export const LOKI_PROVIDER_ID = "loki";
@@ -18,8 +13,49 @@ export const PROD_UPSTREAM = "https://loki.delve.office.com/api/v1/llmapi";
 export const MSIT_UPSTREAM = "https://msit.loki.delve.office.com/api/v1/llmapi";
 export const DF_UPSTREAM = "https://df.loki.delve.office.com/api/v1/llmapi";
 
-/** Loki default upstream endpoint. Override via `models.json` `providers.loki.baseUrl` or `/loki-endpoint`. */
+/** Loki default upstream endpoint (`prod`). */
 export const UPSTREAM = PROD_UPSTREAM;
+
+const ENDPOINT_ALIASES: Readonly<Record<string, string>> = {
+	prod: PROD_UPSTREAM,
+	production: PROD_UPSTREAM,
+	default: PROD_UPSTREAM,
+	msit: MSIT_UPSTREAM,
+	df: DF_UPSTREAM,
+	dogfood: DF_UPSTREAM,
+	sdf: DF_UPSTREAM,
+};
+
+/**
+ * Resolve an endpoint alias (`prod` | `msit` | `df`) or validate a base URL.
+ * Requires HTTPS (or HTTP loopback) with no embedded credentials, query, or hash
+ * so Entra bearer tokens are never sent over cleartext remote connections.
+ */
+export function normalizeLokiEndpoint(input: string): string {
+	const trimmed = input.trim();
+	const alias = ENDPOINT_ALIASES[trimmed.toLowerCase()];
+	if (alias) return alias;
+
+	let url: URL;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		throw new Error(`Invalid Loki endpoint "${input}". Use prod, msit, df, or an https:// URL.`);
+	}
+	const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+	if (
+		(url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash
+	) {
+		throw new Error(
+			"Loki endpoint requires an HTTPS base URL (or HTTP loopback) without credentials, query, or fragment.",
+		);
+	}
+	return url.href.replace(/\/+$/, "");
+}
 
 /** Chat APIs this provider serves. Picked per model from `supported_endpoints`. */
 export type LokiApi = "anthropic-messages" | "openai-responses" | "openai-completions";

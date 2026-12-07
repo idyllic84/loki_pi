@@ -1,30 +1,22 @@
 /**
  * Microsoft Entra (Loki) provider for the Pi Coding Agent.
  *
- * Gives pi access to the Loki LLM API with a corporate M365 identity — the same
- * link GitHub Copilot CLI uses after choosing "Your organization (Microsoft Entra)".
- * Tokens are acquired in-process from the Windows WAM broker, and both the
- * Claude (`/v1/messages`) and OpenAI (`/responses`) models Loki serves are exposed.
+ * Gives pi access to the Loki LLM API with a corporate M365 identity.
+ * Tokens are acquired via Windows WAM broker, and both Claude (`/v1/messages`)
+ * and OpenAI (`/responses`) models served by Loki are discovered dynamically.
  *
  * Modules:
- *   config.ts    constants, endpoint, request headers, dropped fields
- *   wam.ts       Windows WAM token acquisition through msal-node
- *   auth.ts      `/login` Entra SSO flow and silent refresh
- *   catalog.ts   live `GET /models` discovery (no static or cached catalog)
- *   sanitize.ts  Anthropic request-body rewriting for Loki
- *   streams.ts   wrappers around pi's built-in API implementations
- *   quota.ts     live cloud quota/usage query from Loki `GET /quota`
+ *   config.ts         constants, endpoint validation, request headers, dropped fields
+ *   wam.ts            Windows WAM token acquisition through msal-node
+ *   auth.ts           `/login` Entra SSO flow and silent refresh
+ *   catalog.ts        live `GET /models` discovery (no static or cached catalog)
+ *   sanitize.ts       Anthropic request-body rewriting for Loki
+ *   streams.ts        thin `lazyStream` wrappers around pi's built-in API implementations
+ *   quota.ts          live cloud quota/usage query from Loki `GET /quota`
  *   web-grounding.ts  provider-authenticated web search and browsing MCP
- *
- * Install:
- *   npm install            (local-path installs only)
- *   pi install <path-to-this-directory>
- *   /login   ->  Sign in with an account  ->  Microsoft Entra
- *
- * See README.md for configuration and verified upstream behavior.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createProvider, type Credential, type Model, type Provider } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
@@ -40,13 +32,21 @@ import {
 	MSIT_UPSTREAM,
 	PROD_UPSTREAM,
 	UPSTREAM,
+	normalizeLokiEndpoint,
 } from "./config.ts";
-import { wrapLokiStreams } from "./streams.ts";
 import { fetchLokiQuota, formatLokiQuota } from "./quota.ts";
+import { wrapLokiStreams } from "./streams.ts";
 import { registerWebGrounding, registerWebGroundingDefaults } from "./web-grounding.ts";
 
 export { fetchLokiModels } from "./catalog.ts";
-export { DF_UPSTREAM, LOKI_PROVIDER_ID, LOKI_PROVIDER_NAME, MSIT_UPSTREAM, PROD_UPSTREAM } from "./config.ts";
+export {
+	DF_UPSTREAM,
+	LOKI_PROVIDER_ID,
+	LOKI_PROVIDER_NAME,
+	MSIT_UPSTREAM,
+	PROD_UPSTREAM,
+	normalizeLokiEndpoint,
+} from "./config.ts";
 export { fetchLokiQuota, formatLokiQuota, LOKI_QUOTA_API_VERSION } from "./quota.ts";
 export { sanitizeLokiAnthropicPayload } from "./sanitize.ts";
 
@@ -67,20 +67,19 @@ export function getConfiguredLokiEndpoint(): string {
 	if (existsSync(lokiPath)) {
 		try {
 			const raw = JSON.parse(readFileSync(lokiPath, "utf8")) as { endpoint?: string };
-			const saved = raw?.endpoint?.trim();
-			if (saved) return saved.replace(/\/+$/, "");
+			if (raw?.endpoint?.trim()) return normalizeLokiEndpoint(raw.endpoint);
 		} catch {
 			// fall through to models.json / default
 		}
 	}
-	const path = getModelsJsonPath();
-	if (!existsSync(path)) return UPSTREAM;
+	const modelsPath = getModelsJsonPath();
+	if (!existsSync(modelsPath)) return UPSTREAM;
 	try {
-		const raw = JSON.parse(readFileSync(path, "utf8")) as {
+		const raw = JSON.parse(readFileSync(modelsPath, "utf8")) as {
 			providers?: Record<string, { baseUrl?: string }>;
 		};
 		const custom = raw.providers?.[LOKI_PROVIDER_ID]?.baseUrl?.trim();
-		return custom ? custom.replace(/\/+$/, "") : UPSTREAM;
+		return custom ? normalizeLokiEndpoint(custom) : UPSTREAM;
 	} catch {
 		return UPSTREAM;
 	}
@@ -88,9 +87,8 @@ export function getConfiguredLokiEndpoint(): string {
 
 /**
  * Migrate and remove legacy `{ providers: { loki: { baseUrl } } }` entries
- * written to `models.json` by earlier versions so Pi's `ModelRuntime` does not
- * wrap the native Loki provider in a `models.json` overlay (which caches startup
- * `baseUrl` and bypasses `wrapLokiStreams` whenever `liveModels` is empty).
+ * written to `models.json` by earlier versions so Pi's `ModelRuntime` uses the
+ * native Loki provider directly without a static `models.json` overlay.
  */
 function migrateLegacyModelsJsonEndpoint(): void {
 	const path = getModelsJsonPath();
@@ -105,11 +103,14 @@ function migrateLegacyModelsJsonEndpoint(): void {
 		if (!lokiEntry || typeof lokiEntry !== "object" || Array.isArray(lokiEntry)) return;
 		const keys = Object.keys(lokiEntry as Record<string, unknown>);
 		if (keys.length === 1 && keys[0] === "baseUrl") {
-			const legacyUrl = String((lokiEntry as { baseUrl?: unknown }).baseUrl ?? "").trim();
+			const rawLegacy = String((lokiEntry as { baseUrl?: unknown }).baseUrl ?? "").trim();
 			const lokiPath = getLokiConfigPath();
-			if (legacyUrl && !existsSync(lokiPath)) {
-				mkdirSync(dirname(lokiPath), { recursive: true });
-				writeFileSync(lokiPath, `${JSON.stringify({ endpoint: legacyUrl.replace(/\/+$/, "") }, null, 2)}\n`, "utf8");
+			if (rawLegacy && !existsSync(lokiPath)) {
+				const normalized = normalizeLokiEndpoint(rawLegacy);
+				if (normalized !== UPSTREAM) {
+					mkdirSync(dirname(lokiPath), { recursive: true });
+					writeFileSync(lokiPath, `${JSON.stringify({ endpoint: normalized }, null, 2)}\n`, "utf8");
+				}
 			}
 			const nextProviders = { ...(providers as Record<string, unknown>) };
 			delete nextProviders[LOKI_PROVIDER_ID];
@@ -117,27 +118,36 @@ function migrateLegacyModelsJsonEndpoint(): void {
 			writeFileSync(path, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
 		}
 	} catch {
-		// leave user's models.json untouched if unreadable
+		// leave user's models.json untouched if unreadable or invalid
 	}
 }
 
-/** Persist the selected Loki endpoint into `~/.pi/agent/loki.json`. */
+/**
+ * Persist the selected Loki endpoint into `~/.pi/agent/loki.json` (removing the
+ * file when returning to the default `prod` endpoint so no stale state lingers).
+ */
 export function saveConfiguredLokiEndpoint(baseUrl: string): string {
-	const normalized = baseUrl.trim().replace(/\/+$/, "");
+	const normalized = normalizeLokiEndpoint(baseUrl);
 	const lokiPath = getLokiConfigPath();
-	mkdirSync(dirname(lokiPath), { recursive: true });
-	writeFileSync(lokiPath, `${JSON.stringify({ endpoint: normalized }, null, 2)}\n`, "utf8");
+	if (normalized === UPSTREAM) {
+		rmSync(lokiPath, { force: true });
+	} else {
+		mkdirSync(dirname(lokiPath), { recursive: true });
+		writeFileSync(lokiPath, `${JSON.stringify({ endpoint: normalized }, null, 2)}\n`, "utf8");
+	}
 	migrateLegacyModelsJsonEndpoint();
 	return normalized;
 }
 
-export function createLokiProvider(initialEndpoint?: string): Provider<LokiApi> {
-	const activeEndpoint = (initialEndpoint || getConfiguredLokiEndpoint()).replace(/\/+$/, "");
+export function createLokiProvider(pinnedEndpoint?: string): Provider<LokiApi> {
+	const fixedEndpoint = pinnedEndpoint ? normalizeLokiEndpoint(pinnedEndpoint) : undefined;
+	const resolveEndpoint = () => fixedEndpoint ?? getConfiguredLokiEndpoint();
 	let liveModels: readonly Model<LokiApi>[] = [];
+
 	const base = createProvider<LokiApi>({
 		id: LOKI_PROVIDER_ID,
 		name: LOKI_PROVIDER_NAME,
-		baseUrl: activeEndpoint,
+		baseUrl: resolveEndpoint(),
 		headers: LOKI_HEADERS,
 		auth: { oauth: lokiEntraOAuth },
 		models: [],
@@ -150,6 +160,9 @@ export function createLokiProvider(initialEndpoint?: string): Provider<LokiApi> 
 
 	return {
 		...base,
+		get baseUrl() {
+			return resolveEndpoint();
+		},
 		getModels: () => liveModels,
 		getAllModels: () => liveModels,
 		refreshModels: async (context) => {
@@ -157,29 +170,45 @@ export function createLokiProvider(initialEndpoint?: string): Provider<LokiApi> 
 				// Pi runs cache-only refresh phases at startup. Never restore their
 				// stored models; remove only Loki's old snapshot, not other providers'.
 				if (context.stored || !context.credential) {
-					await context.publish({ persist: null, update: () => {
-						if (!context.credential) liveModels = [];
-					} });
+					await context.publish({
+						persist: null,
+						update: () => {
+							if (!context.credential) liveModels = [];
+						},
+					});
 				}
 				return;
 			}
 			context.signal.throwIfAborted();
 			// Clear the previous in-memory list BEFORE attempting the refresh. A
 			// failed/aborted request must not present old models as a fresh catalog.
-			const published = await context.publish({ persist: null, update: () => { liveModels = []; } });
+			const published = await context.publish({
+				persist: null,
+				update: () => {
+					liveModels = [];
+				},
+			});
 			if (!published) return;
-			const refreshed = await fetchLokiModels({ ...context, baseUrl: context.baseUrl || activeEndpoint });
+			const explicitSaved = existsSync(getLokiConfigPath());
+			const refreshed = await fetchLokiModels({
+				...context,
+				baseUrl: fixedEndpoint ?? (explicitSaved ? getConfiguredLokiEndpoint() : (context.baseUrl || getConfiguredLokiEndpoint())),
+			});
 			context.signal.throwIfAborted();
-			await context.publish({ persist: null, update: () => { liveModels = refreshed; } });
+			await context.publish({
+				persist: null,
+				update: () => {
+					liveModels = refreshed;
+				},
+			});
 		},
 	};
 }
 
 /**
  * Pi waits for async extension factories before startup model selection and
- * --list-models. Its normal registration refresh is cache-only, so explicitly
- * fetch here as well. WAM has no rotated refresh token: re-acquiring a startup
- * token in memory cannot lose a browser OAuth refresh token.
+ * `--list-models`. Its normal registration refresh is cache-only, so explicitly
+ * fetch here as well.
  */
 export async function loadStartupCatalog(
 	provider: Provider<LokiApi>,
@@ -206,11 +235,7 @@ export async function loadStartupCatalog(
 
 async function resolveEndpointArg(arg: string, ctx: ExtensionCommandContext): Promise<string | undefined> {
 	const trimmed = arg.trim();
-	const low = trimmed.toLowerCase();
-	if (low === "prod" || low === "production" || low === "default") return PROD_UPSTREAM;
-	if (low === "msit") return MSIT_UPSTREAM;
-	if (low === "df" || low === "dogfood" || low === "sdf") return DF_UPSTREAM;
-	if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed.replace(/\/+$/, "");
+	if (trimmed) return normalizeLokiEndpoint(trimmed);
 
 	const current = getConfiguredLokiEndpoint();
 	const options = [
@@ -225,8 +250,8 @@ async function resolveEndpointArg(arg: string, ctx: ExtensionCommandContext): Pr
 	if (choice.startsWith("MSIT")) return MSIT_UPSTREAM;
 	if (choice.startsWith("Dogfood")) return DF_UPSTREAM;
 	const entered = await ctx.ui.input("Enter Loki baseUrl:", current);
-	if (!entered || !entered.trim()) return undefined;
-	return entered.trim().replace(/\/+$/, "");
+	if (!entered?.trim()) return undefined;
+	return normalizeLokiEndpoint(entered);
 }
 
 export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<void> {
@@ -249,12 +274,16 @@ export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<v
 	pi.registerCommand("loki-endpoint", {
 		description: "View or switch Loki models and WebGrounding (prod | msit | df | <https://...>)",
 		handler: async (args, ctx) => {
-			const nextUrl = await resolveEndpointArg(args, ctx);
+			let nextUrl: string | undefined;
+			try {
+				nextUrl = await resolveEndpointArg(args, ctx);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				return;
+			}
 			if (!nextUrl) return;
 
 			const savedUrl = saveConfiguredLokiEndpoint(nextUrl);
-			// Re-register with the new endpoint and refresh live catalog from `<savedUrl>/models`
-			pi.registerProvider(createLokiProvider(savedUrl));
 			registerWebGrounding(pi, savedUrl);
 			if (!await ctx.modelRegistry.getProviderAuth(LOKI_PROVIDER_ID)) {
 				ctx.ui.notify(`Loki endpoint saved as ${savedUrl}. Run /login loki to fetch /models.`, "warning");
@@ -286,8 +315,6 @@ export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<v
 				return;
 			}
 			const models = ctx.modelRegistry.getModelsOfType("chat", LOKI_PROVIDER_ID);
-			// Rebind the active Loki model so its `baseUrl` points at the new endpoint immediately
-			// without requiring the user to re-run `/model`.
 			if (ctx.model?.provider === LOKI_PROVIDER_ID) {
 				const updatedActiveModel = models.find((m) => m.id === ctx.model?.id) ?? { ...ctx.model, baseUrl: savedUrl };
 				await pi.setModel(updatedActiveModel);

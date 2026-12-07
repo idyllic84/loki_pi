@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { ExtensionCommandContext, McpServerConfig } from "@earendil-works/pi-coding-agent";
 import { fetchLokiModels } from "../catalog.ts";
+import { DF_UPSTREAM, MSIT_UPSTREAM, PROD_UPSTREAM, normalizeLokiEndpoint } from "../config.ts";
 
 const endpoint = "https://catalog.example.test/llmapi";
 const credential = { type: "oauth" as const, access: "TEST-NOT-A-REAL-TOKEN", refresh: "wam:test@example.test", expires: Date.now() + 86400_000 };
@@ -249,8 +250,10 @@ test("/loki-endpoint immediately rebinds the active Loki session model to the ne
 			baseUrl: "https://loki.delve.office.com/api/v1/llmapi",
 		};
 		let latestProvider: any;
+		let providerRegistrations = 0;
+		const notifications: Array<{ text: string; level: string }> = [];
 		await ext.default({
-			registerProvider: (p: any) => { latestProvider = p; },
+			registerProvider: (p: any) => { latestProvider = p; providerRegistrations++; },
 			registerMcpServer: () => {},
 			unregisterMcpServer: () => {},
 			registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }) => {
@@ -262,13 +265,15 @@ test("/loki-endpoint immediately rebinds the active Loki session model to the ne
 			},
 			on: () => () => {},
 		});
+		assert.equal(providerRegistrations, 1);
 		delete process.env.PI_OFFLINE;
+		let expectedFetchUrl = "https://msit.loki.delve.office.com/api/v1/llmapi/models";
 		t.mock.method(globalThis, "fetch", async (url: string) => {
-			assert.equal(url, "https://msit.loki.delve.office.com/api/v1/llmapi/models");
+			assert.equal(url, expectedFetchUrl);
 			return new Response(JSON.stringify({ data: [entry("claude-opus-5.5")] }));
 		});
 		const ctx = {
-			model: activeModel,
+			get model() { return activeModel; },
 			modelRegistry: {
 				getProviderAuth: async () => credential,
 				refresh: async ({ signal }: any) => {
@@ -284,17 +289,43 @@ test("/loki-endpoint immediately rebinds the active Loki session model to the ne
 				},
 				getModelsOfType: () => latestProvider.getModels(),
 			},
-			ui: { notify: () => {} },
+			ui: { notify: (text: string, level: string) => notifications.push({ text, level }) },
 		} as unknown as ExtensionCommandContext;
 
 		writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { loki: { baseUrl: "https://df.loki.delve.office.com/api/v1/llmapi" } } }));
 		await commands.get("loki-endpoint")!.handler("msit", ctx);
-		assert.equal(activeModel.baseUrl, "https://msit.loki.delve.office.com/api/v1/llmapi");
+		assert.equal(providerRegistrations, 1, "Endpoint switch updates the single registered provider in place without re-registering.");
+		assert.equal(latestProvider.baseUrl, MSIT_UPSTREAM);
+		assert.equal(activeModel.baseUrl, MSIT_UPSTREAM);
+		assert.equal(existsSync(join(dir, "loki.json")), true);
 		const cleanedModelsJson = JSON.parse(readFileSync(join(dir, "models.json"), "utf8"));
 		assert.equal(cleanedModelsJson.providers?.loki, undefined, "Legacy models.json overlay must be removed so wrapLokiStreams (X-ConversationId) is never bypassed.");
+
+		// Insecure remote HTTP must be rejected without changing the active endpoint
+		await commands.get("loki-endpoint")!.handler("http://insecure.example.com/llmapi", ctx);
+		assert.equal(latestProvider.baseUrl, MSIT_UPSTREAM);
+		assert.equal(notifications.at(-1)?.level, "error");
+
+		// Switching back to default `prod` removes `loki.json` cleanly
+		expectedFetchUrl = "https://loki.delve.office.com/api/v1/llmapi/models";
+		await commands.get("loki-endpoint")!.handler("prod", ctx);
+		assert.equal(latestProvider.baseUrl, PROD_UPSTREAM);
+		assert.equal(activeModel.baseUrl, PROD_UPSTREAM);
+		assert.equal(existsSync(join(dir, "loki.json")), false);
 	} finally {
 		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
 		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("normalizeLokiEndpoint resolves aliases and rejects insecure or credentialed URLs", () => {
+	assert.equal(normalizeLokiEndpoint("prod"), PROD_UPSTREAM);
+	assert.equal(normalizeLokiEndpoint("msit"), MSIT_UPSTREAM);
+	assert.equal(normalizeLokiEndpoint("df"), DF_UPSTREAM);
+	assert.equal(normalizeLokiEndpoint("https://custom.example.com/v1/llmapi/"), "https://custom.example.com/v1/llmapi");
+	assert.equal(normalizeLokiEndpoint("http://127.0.0.1:8787/llmapi/"), "http://127.0.0.1:8787/llmapi");
+	assert.throws(() => normalizeLokiEndpoint("http://remote.example.com/llmapi"), /HTTPS/);
+	assert.throws(() => normalizeLokiEndpoint("https://user:pass@custom.example.com/llmapi"), /credentials/);
+	assert.throws(() => normalizeLokiEndpoint("https://custom.example.com/llmapi?foo=1"), /query/);
 });

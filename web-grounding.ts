@@ -1,21 +1,13 @@
 /** Register Loki's WebGrounding service with Pi's built-in MCP client. */
 import type { ExtensionAPI, McpServerConfig } from "@earendil-works/pi-coding-agent";
-import { LOKI_HEADERS, LOKI_PROVIDER_ID } from "./config.ts";
+import { LOKI_HEADERS, LOKI_PROVIDER_ID, normalizeLokiEndpoint } from "./config.ts";
 
 export const WEB_GROUNDING_SERVER = "loki-web";
 
 export function createWebGroundingConfig(baseUrl: string): McpServerConfig {
-	const url = new URL(baseUrl);
-	const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-	if (
-		(url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
-		url.username || url.password || url.search || url.hash
-	) {
-		throw new Error("Loki WebGrounding requires an HTTPS base URL (or HTTP loopback) without credentials, query or fragment.");
-	}
-	url.pathname = `${url.pathname.replace(/\/+$/, "")}/tools/web/mcp`;
+	const normalized = normalizeLokiEndpoint(baseUrl);
 	return {
-		url: url.href,
+		url: `${normalized}/tools/web/mcp`,
 		// Pi resolves the current provider token for EVERY request, including silent
 		// OAuth refreshes and /logout. Do not copy a short-lived token into headers.
 		auth: { provider: LOKI_PROVIDER_ID },
