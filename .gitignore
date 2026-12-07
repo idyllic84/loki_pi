@@ -10,6 +10,7 @@ package-lock.json
 accounts.json
 token-cache.json
 models.json
+loki.json
 models-store.json
 settings.json
 *.pem

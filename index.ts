@@ -50,12 +50,29 @@ export { DF_UPSTREAM, LOKI_PROVIDER_ID, LOKI_PROVIDER_NAME, MSIT_UPSTREAM, PROD_
 export { fetchLokiQuota, formatLokiQuota, LOKI_QUOTA_API_VERSION } from "./quota.ts";
 export { sanitizeLokiAnthropicPayload } from "./sanitize.ts";
 
+function getLokiConfigPath(): string {
+	return join(getAgentDir(), "loki.json");
+}
+
 function getModelsJsonPath(): string {
 	return join(getAgentDir(), "models.json");
 }
 
-/** Read `providers.loki.baseUrl` from `~/.pi/agent/models.json` if configured. */
+/**
+ * Read the configured Loki endpoint from `~/.pi/agent/loki.json`, falling back
+ * to `providers.loki.baseUrl` in `~/.pi/agent/models.json` if present.
+ */
 export function getConfiguredLokiEndpoint(): string {
+	const lokiPath = getLokiConfigPath();
+	if (existsSync(lokiPath)) {
+		try {
+			const raw = JSON.parse(readFileSync(lokiPath, "utf8")) as { endpoint?: string };
+			const saved = raw?.endpoint?.trim();
+			if (saved) return saved.replace(/\/+$/, "");
+		} catch {
+			// fall through to models.json / default
+		}
+	}
 	const path = getModelsJsonPath();
 	if (!existsSync(path)) return UPSTREAM;
 	try {
@@ -69,47 +86,48 @@ export function getConfiguredLokiEndpoint(): string {
 	}
 }
 
-/** Persist `providers.loki.baseUrl` into `~/.pi/agent/models.json`. */
+/**
+ * Migrate and remove legacy `{ providers: { loki: { baseUrl } } }` entries
+ * written to `models.json` by earlier versions so Pi's `ModelRuntime` does not
+ * wrap the native Loki provider in a `models.json` overlay (which caches startup
+ * `baseUrl` and bypasses `wrapLokiStreams` whenever `liveModels` is empty).
+ */
+function migrateLegacyModelsJsonEndpoint(): void {
+	const path = getModelsJsonPath();
+	if (!existsSync(path)) return;
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		const doc = parsed as Record<string, unknown>;
+		const providers = doc.providers;
+		if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;
+		const lokiEntry = (providers as Record<string, unknown>)[LOKI_PROVIDER_ID];
+		if (!lokiEntry || typeof lokiEntry !== "object" || Array.isArray(lokiEntry)) return;
+		const keys = Object.keys(lokiEntry as Record<string, unknown>);
+		if (keys.length === 1 && keys[0] === "baseUrl") {
+			const legacyUrl = String((lokiEntry as { baseUrl?: unknown }).baseUrl ?? "").trim();
+			const lokiPath = getLokiConfigPath();
+			if (legacyUrl && !existsSync(lokiPath)) {
+				mkdirSync(dirname(lokiPath), { recursive: true });
+				writeFileSync(lokiPath, `${JSON.stringify({ endpoint: legacyUrl.replace(/\/+$/, "") }, null, 2)}\n`, "utf8");
+			}
+			const nextProviders = { ...(providers as Record<string, unknown>) };
+			delete nextProviders[LOKI_PROVIDER_ID];
+			doc.providers = nextProviders;
+			writeFileSync(path, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+		}
+	} catch {
+		// leave user's models.json untouched if unreadable
+	}
+}
+
+/** Persist the selected Loki endpoint into `~/.pi/agent/loki.json`. */
 export function saveConfiguredLokiEndpoint(baseUrl: string): string {
 	const normalized = baseUrl.trim().replace(/\/+$/, "");
-	const path = getModelsJsonPath();
-	let doc: Record<string, unknown> = { $schema: "https://pi.dev/schemas/models.schema.json" };
-	if (existsSync(path)) {
-		try {
-			const parsed = JSON.parse(readFileSync(path, "utf8"));
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				doc = parsed as Record<string, unknown>;
-			}
-		} catch {
-			// overwrite malformed JSON with clean object
-		}
-	}
-	const providers =
-		doc.providers && typeof doc.providers === "object" && !Array.isArray(doc.providers)
-			? { ...(doc.providers as Record<string, unknown>) }
-			: {};
-	const currentLoki =
-		providers[LOKI_PROVIDER_ID] &&
-		typeof providers[LOKI_PROVIDER_ID] === "object" &&
-		!Array.isArray(providers[LOKI_PROVIDER_ID])
-			? { ...(providers[LOKI_PROVIDER_ID] as Record<string, unknown>) }
-			: {};
-
-	if (normalized === UPSTREAM) {
-		delete currentLoki.baseUrl;
-	} else {
-		currentLoki.baseUrl = normalized;
-	}
-
-	if (Object.keys(currentLoki).length > 0) {
-		providers[LOKI_PROVIDER_ID] = currentLoki;
-	} else {
-		delete providers[LOKI_PROVIDER_ID];
-	}
-	doc.providers = providers;
-
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+	const lokiPath = getLokiConfigPath();
+	mkdirSync(dirname(lokiPath), { recursive: true });
+	writeFileSync(lokiPath, `${JSON.stringify({ endpoint: normalized }, null, 2)}\n`, "utf8");
+	migrateLegacyModelsJsonEndpoint();
 	return normalized;
 }
 
@@ -212,6 +230,7 @@ async function resolveEndpointArg(arg: string, ctx: ExtensionCommandContext): Pr
 }
 
 export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<void> {
+	migrateLegacyModelsJsonEndpoint();
 	const provider = createLokiProvider();
 	try {
 		if (process.env.PI_OFFLINE !== undefined) {
@@ -249,11 +268,17 @@ export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<v
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (result.aborted) {
+				if (ctx.model?.provider === LOKI_PROVIDER_ID) {
+					await pi.setModel({ ...ctx.model, baseUrl: savedUrl });
+				}
 				ctx.ui.notify("Loki endpoint saved, but the live model refresh was aborted or timed out.", "warning");
 				return;
 			}
 			const refreshErr = result.errors.get(LOKI_PROVIDER_ID);
 			if (refreshErr) {
+				if (ctx.model?.provider === LOKI_PROVIDER_ID) {
+					await pi.setModel({ ...ctx.model, baseUrl: savedUrl });
+				}
 				ctx.ui.notify(
 					`Loki endpoint saved as ${savedUrl}, but GET /models failed: ${refreshErr.message}`,
 					"warning",
@@ -264,10 +289,8 @@ export default async function lokiProviderExtension(pi: ExtensionAPI): Promise<v
 			// Rebind the active Loki model so its `baseUrl` points at the new endpoint immediately
 			// without requiring the user to re-run `/model`.
 			if (ctx.model?.provider === LOKI_PROVIDER_ID) {
-				const updatedActiveModel = models.find((m) => m.id === ctx.model?.id);
-				if (updatedActiveModel) {
-					await pi.setModel(updatedActiveModel);
-				}
+				const updatedActiveModel = models.find((m) => m.id === ctx.model?.id) ?? { ...ctx.model, baseUrl: savedUrl };
+				await pi.setModel(updatedActiveModel);
 			}
 			ctx.ui.notify(
 				`Loki endpoint switched to ${savedUrl} (${models.length} models synced from /models).`,

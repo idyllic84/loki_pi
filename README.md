@@ -99,7 +99,7 @@ pi --model loki/claude-opus-5.5:high
 /loki-endpoint df
 ```
 
-不带参数时会打开环境选择菜单。切换后会自动更新模型列表和网页工具连接，并将自定义环境保存到 `~/.pi/agent/models.json`。
+不带参数时会打开环境选择菜单。切换后会自动更新模型列表和网页工具连接，并将环境选择保存到 `~/.pi/agent/loki.json`。
 
 ### 网页搜索与阅读（MCP）
 
@@ -143,7 +143,7 @@ npm install
 
 ## 隐私与卸载
 
-- 登录凭证由 Pi 保存在 `~/.pi/agent/auth.json`，环境配置保存在 `~/.pi/agent/models.json`，请勿公开或提交这些文件。
+- 登录凭证由 Pi 保存在 `~/.pi/agent/auth.json`，环境配置保存在 `~/.pi/agent/loki.json`，请勿公开或提交这些文件。
 - 不要在提示词、搜索词或网页 URL 中发送未获授权的数据；抓取到的网页内容应视为不可信外部数据。
 - 不要将 `/loki-endpoint` 指向不可信的自定义地址，否则对方会收到你的令牌和请求内容。
 

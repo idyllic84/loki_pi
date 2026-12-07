@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { ExtensionCommandContext, McpServerConfig } from "@earendil-works/pi-coding-agent";
 import { fetchLokiModels } from "../catalog.ts";
@@ -287,8 +287,11 @@ test("/loki-endpoint immediately rebinds the active Loki session model to the ne
 			ui: { notify: () => {} },
 		} as unknown as ExtensionCommandContext;
 
+		writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { loki: { baseUrl: "https://df.loki.delve.office.com/api/v1/llmapi" } } }));
 		await commands.get("loki-endpoint")!.handler("msit", ctx);
 		assert.equal(activeModel.baseUrl, "https://msit.loki.delve.office.com/api/v1/llmapi");
+		const cleanedModelsJson = JSON.parse(readFileSync(join(dir, "models.json"), "utf8"));
+		assert.equal(cleanedModelsJson.providers?.loki, undefined, "Legacy models.json overlay must be removed so wrapLokiStreams (X-ConversationId) is never bypassed.");
 	} finally {
 		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
 		if (oldOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = oldOffline;
