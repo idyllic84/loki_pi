@@ -4,9 +4,9 @@ Connect [Pi Coding Agent](https://pi.dev) to Loki using your corporate Microsoft
 
 ## Prerequisites
 
-- A Windows machine signed in to a corporate Microsoft 365 account.
-- Access to the Loki service on that account.
+- A corporate Microsoft 365 account with access to the Loki service.
 - A working `pi` installation (with built-in MCP support recommended).
+- On Windows, sign-in uses Windows WAM SSO by default (required for tenants with Entra Token Protection). On macOS, Linux, or Windows environments where WAM is unavailable, sign-in automatically falls back to **Browser PKCE** or **Device Code Flow**.
 
 > This extension is not an official Microsoft or Pi product. Installing it does not grant access to Loki; all requests are sent using your corporate identity and are subject to upstream service and organizational policies.
 
@@ -49,9 +49,11 @@ pi
 
 Choose **Microsoft Entra**, then pick your sign-in method:
 
-- **M365 Silent SSO**: Silently authenticates using the corporate account already signed in on Windows (recommended).
+- **M365 Silent SSO** *(Windows)*: Silently authenticates using Windows WAM SSO, with automatic fallback to Browser PKCE or Device Code if WAM is unavailable.
 - **Specify M365 account (UPN / email)**: Manually enter the corporate email address to use.
-- **Windows account picker**: Open the Windows system account picker to switch or add an account.
+- **Windows account picker** *(Windows)*: Open the Windows system account picker to switch or add an account.
+- **Browser sign-in (PKCE)**: Sign in via your system browser with a local callback (for macOS, Linux, or tenants without WAM).
+- **Device code sign-in**: Sign in using a verification code on any browser (for headless or remote sessions).
 
 Once signed in, Pi fetches the live model catalog from the active endpoint and silently refreshes tokens before expiry. To sign out, run `/logout` and choose **Microsoft Entra**.
 
@@ -143,7 +145,7 @@ Sign in with `/login` first, then reconnect in `/mcp` or run `/reload`. Note tha
 
 ## Privacy & Uninstall
 
-- Credentials are stored by Pi in `~/.pi/agent/auth.json`, and custom endpoint settings are stored in `~/.pi/agent/loki.json`. Do not share or commit these files.
+- Credentials are stored by Pi in `~/.pi/agent/auth.json`, non-WAM MSAL refresh tokens in `~/.pi/agent/loki-msal-cache.json`, and custom endpoint settings in `~/.pi/agent/loki.json`. Do not share or commit these files.
 - Do not include unauthorized data in prompts, search queries, or URLs; treat fetched webpage content as untrusted external data.
 - Never point `/loki-endpoint` to an untrusted custom URL, as it would receive your bearer token and request payload.
 
