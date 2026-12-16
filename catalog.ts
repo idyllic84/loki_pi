@@ -8,6 +8,7 @@ import {
 	type LokiApi,
 	UPSTREAM,
 } from "./config.ts";
+import { extractLokiTrace, formatLokiTrace, recordLokiError } from "./trace.ts";
 
 type Cost = Model<LokiApi>["cost"];
 
@@ -214,7 +215,11 @@ export async function fetchLokiModels(context: RefreshModelsContext): Promise<re
 		} catch {
 			// Ignore non-JSON error responses
 		}
-		throw new Error(`Loki GET /models failed: HTTP ${response.status}${detail}. No cached or static models were used.`);
+		const trace = extractLokiTrace(response.headers);
+		const suffix = formatLokiTrace(trace);
+		const baseMsg = `Loki GET /models failed: HTTP ${response.status}${detail}. No cached or static models were used.`;
+		recordLokiError({ operation: "GET /models", endpoint: baseUrl, status: response.status, trace, message: baseMsg });
+		throw new Error(`${baseMsg}${suffix ? ` ${suffix}` : ""}`);
 	}
 
 	let body: { data?: LokiUpstreamModel[] } | null;

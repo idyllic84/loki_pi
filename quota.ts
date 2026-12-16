@@ -5,6 +5,7 @@
  */
 
 import { CREDIT_TO_USD, LOKI_HEADERS, UPSTREAM } from "./config.ts";
+import { extractLokiTrace, formatLokiTrace, recordLokiError } from "./trace.ts";
 
 /** Loki's `/quota` endpoint currently accepts only API version `2026-09-28`. */
 export const LOKI_QUOTA_API_VERSION = "2026-09-28";
@@ -62,7 +63,11 @@ export async function fetchLokiQuota(
 		} catch {
 			// Ignore non-JSON error responses
 		}
-		throw new Error(`Loki GET /quota failed: HTTP ${response.status}${detail}.`);
+		const trace = extractLokiTrace(response.headers);
+		const suffix = formatLokiTrace(trace);
+		const baseMsg = `Loki GET /quota failed: HTTP ${response.status}${detail}.`;
+		recordLokiError({ operation: "GET /quota", endpoint: normalized, status: response.status, trace, message: baseMsg });
+		throw new Error(`${baseMsg}${suffix ? ` ${suffix}` : ""}`);
 	}
 
 	let body: LokiQuotaResponse | null;

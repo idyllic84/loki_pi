@@ -329,3 +329,76 @@ test("normalizeLokiEndpoint resolves aliases and rejects insecure or credentiale
 	assert.throws(() => normalizeLokiEndpoint("https://user:pass@custom.example.com/llmapi"), /credentials/);
 	assert.throws(() => normalizeLokiEndpoint("https://custom.example.com/llmapi?foo=1"), /query/);
 });
+
+test("wrapLokiStreams appends server request-id / correlation headers on error and logs to loki-errors.log", async () => {
+	const piSdkDir = process.env.PI_TEST_SDK;
+	if (!piSdkDir) return;
+	const { createJiti } = createRequire(join(piSdkDir, "package.json"))("jiti");
+	const jiti = createJiti(import.meta.url, {
+		alias: {
+			"@earendil-works/pi-ai/compat": join(piSdkDir, "../ai/dist/compat.js"),
+			"@earendil-works/pi-ai": join(piSdkDir, "../ai/dist/index.js"),
+			"@earendil-works/pi-coding-agent": join(piSdkDir, "dist/index.js"),
+		},
+	});
+	const { wrapLokiStreams } = await jiti.import("../streams.ts");
+	const dir = mkdtempSync(join(tmpdir(), "loki-pi-trace-"));
+	const oldDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const fakeInner = {
+			stream: (_model: any, _ctx: any, options: any) => {
+				return (async function* () {
+					await options?.onResponse?.(
+						{
+							status: 403,
+							headers: {
+								"request-id": "pi-req-1111",
+								"x-correlationid": "pi-corr-2222",
+								"ms-cv": "pi-cv.3",
+							},
+						},
+						_model,
+					);
+					yield {
+						type: "error",
+						reason: "error",
+						error: {
+							role: "assistant",
+							content: [],
+							api: "anthropic-messages",
+							provider: "loki",
+							model: "claude-opus-5.5",
+							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							stopReason: "error",
+							errorMessage: '403 {"error":{"code":"model_not_allowed"}}',
+							timestamp: Date.now(),
+						},
+					};
+				})() as any;
+			},
+			streamSimple: (...args: any[]) => (fakeInner.stream as any)(...args),
+		};
+		const wrapped = wrapLokiStreams(fakeInner);
+		const model: any = { id: "claude-opus-5.5", api: "anthropic-messages", provider: "loki", baseUrl: PROD_UPSTREAM };
+		const stream = wrapped.stream(model, { messages: [] } as any, { sessionId: "sess-pi-9999" });
+		const finalMsg = await stream.result();
+		assert.match(finalMsg.errorMessage || "", /request-id=pi-req-1111/);
+		assert.match(finalMsg.errorMessage || "", /x-correlationid=pi-corr-2222/);
+		assert.match(finalMsg.errorMessage || "", /ms-cv=pi-cv\.3/);
+		assert.match(finalMsg.errorMessage || "", /conversation-id=sess-pi-9999/);
+
+		const logFile = join(dir, "loki-errors.log");
+		assert.equal(existsSync(logFile), true);
+		const row = JSON.parse(readFileSync(logFile, "utf8").trim());
+		assert.equal(row.status, 403);
+		assert.equal(row.requestId, "pi-req-1111");
+		assert.equal(row.correlationId, "pi-corr-2222");
+		assert.equal(row.msCv, "pi-cv.3");
+		assert.equal(row.conversationId, "sess-pi-9999");
+		assert.equal(row.model, "claude-opus-5.5");
+	} finally {
+		if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

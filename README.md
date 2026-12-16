@@ -146,6 +146,7 @@ Sign in with `/login` first, then reconnect in `/mcp` or run `/reload`. Note tha
 ## Privacy & Uninstall
 
 - Credentials are stored by Pi in `~/.pi/agent/auth.json`, non-WAM MSAL refresh tokens in `~/.pi/agent/loki-msal-cache.json`, and custom endpoint settings in `~/.pi/agent/loki.json`. Do not share or commit these files.
+- Failed requests append non-sensitive trace metadata (`request-id`, `x-correlationid`, `ms-cv`, `conversation-id`) to the error message and `~/.pi/agent/loki-errors.log`.
 - Do not include unauthorized data in prompts, search queries, or URLs; treat fetched webpage content as untrusted external data.
 - Never point `/loki-endpoint` to an untrusted custom URL, as it would receive your bearer token and request payload.
 
